@@ -740,7 +740,25 @@ if "cv_pdf_final" in st.session_state:
                     )
 
         with st.expander("¿Tienes un código de administrador?"):
-            clave_admin = obtener_secreto("CODIGO_ADMIN", "NICK2026")
-            if st.text_input("Ingresa código:", key="admin_cv").strip() == clave_admin:
-                st.session_state["cv_pagado"] = True
-                st.rerun()
+            clave_admin = obtener_secreto("CODIGO_ADMIN", "")
+            intentos = st.session_state.get("intentos_admin_cv", 0)
+
+            if not clave_admin:
+                st.caption("Acceso de administrador deshabilitado.")
+            elif intentos >= 2:
+                st.error("🔒 Acceso bloqueado tras 2 intentos fallidos.")
+            else:
+                codigo_ingresado = st.text_input(
+                    "Ingresa código:", type="password", key="admin_cv"
+                ).strip()
+                if st.button("Validar código", key="btn_admin_cv"):
+                    if codigo_ingresado == clave_admin:
+                        st.session_state["cv_pagado"] = True
+                        st.session_state["intentos_admin_cv"] = 0
+                        st.rerun()
+                    elif codigo_ingresado:
+                        st.session_state["intentos_admin_cv"] = intentos + 1
+                        if st.session_state["intentos_admin_cv"] >= 2:
+                            st.rerun()
+                        else:
+                            st.warning("Código incorrecto. Te queda 1 intento antes del bloqueo.")
