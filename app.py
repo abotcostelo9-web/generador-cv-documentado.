@@ -1,8 +1,9 @@
+import hmac
 import io
 import json
 import os
-import random
 import re
+import time
 import urllib.parse
 import urllib.request
 
@@ -14,10 +15,15 @@ from google.genai import types
 from PIL import Image, ImageDraw, ImageOps, UnidentifiedImageError
 from pypdf import PdfReader, PdfWriter
 
-# --- DATOS DE COBRO (CAMBIA SOLO TU NÚMERO DE YAPE EN LA LÍNEA SIGUIENTE) ---
+# --- DATOS DE COBRO ---
 NUMERO_YAPE = "921841343"
 TITULAR_YAPE = "Nick C."
 PRECIO_SOLES = "S/ 3.00"
+
+# --- LÍMITES DE SEGURIDAD DEL SERVIDOR ---
+MAX_TOTAL_ANEXOS_MB = 15
+MAX_PAGINAS_PDF = 25
+MAX_GENERACIONES_SESION = 8
 
 # PALETA EXACTA DEL MODELO (AZUL MARINO Y GRIS CLARO)
 NAVY = (27, 50, 82)
@@ -29,6 +35,28 @@ st.set_page_config(
     page_title="Generador de CV Documentado",
     page_icon="🪪",
     layout="centered",
+)
+
+st.markdown(
+    """
+    <style>
+    header[data-testid="stHeader"],
+    [data-testid="stToolbar"],
+    [data-testid="stDecoration"],
+    [data-testid="stStatusWidget"],
+    [data-testid="InputInstructions"] {
+        display: none !important;
+    }
+    .block-container {
+        padding-top: 2rem !important;
+    }
+    #MainMenu, footer {
+        visibility: hidden !important;
+        display: none !important;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
 )
 
 load_dotenv()
@@ -52,8 +80,12 @@ if not api_key:
 client = genai.Client(api_key=api_key)
 
 
-def verificar_pago_yape(codigo_operacion):
-    """Consulta a Google Sheets si llegó un Yape real de S/ 3.00 con el código CV-XXXX."""
+def verificar_pago_yape(codigo_seguridad, servicio="CV"):
+    """Consulta a Google Sheets si llegó un Yape real con monto exacto y código de seguridad de 3 dígitos."""
+    codigo_limpio = re.sub(r"\D", "", str(codigo_seguridad)).strip()
+    if len(codigo_limpio) != 3:
+        return False
+
     webhook_url = obtener_secreto("WEBHOOK_PAGO_URL")
     token = obtener_secreto("TOKEN_WEBHOOK")
     if not webhook_url or not token:
@@ -62,7 +94,8 @@ def verificar_pago_yape(codigo_operacion):
     datos_post = urllib.parse.urlencode({
         "token": token,
         "accion": "verificar",
-        "codigo": codigo_operacion,
+        "servicio": servicio,
+        "codigo": codigo_limpio,
     }).encode("utf-8")
 
     try:
@@ -477,6 +510,11 @@ def dni_doble_a_pagina_pdf(img_frente, img_reverso):
 
 
 def empaquetar_cv_documentado(portada_bytes, archivos_dni, otros_anexos):
+    todos_archivos = list(archivos_dni) + list(otros_anexos)
+    peso_total = sum(getattr(f, "size", 0) for f in todos_archivos)
+    if peso_total > MAX_TOTAL_ANEXOS_MB * 1024 * 1024:
+        raise ValueError(f"Los documentos adjuntos superan el máximo permitido de {MAX_TOTAL_ANEXOS_MB} MB en total.")
+
     writer = PdfWriter()
     writer.append(io.BytesIO(portada_bytes))
 
@@ -503,6 +541,9 @@ def empaquetar_cv_documentado(portada_bytes, archivos_dni, otros_anexos):
             writer.append(reader)
         else:
             writer.append(io.BytesIO(imagen_a_pagina_pdf(f)))
+
+    if len(writer.pages) > MAX_PAGINAS_PDF:
+        raise ValueError(f"El PDF final excede el límite de {MAX_PAGINAS_PDF} páginas. Sube menos hojas o certificados.")
 
     salida = io.BytesIO()
     writer.write(salida)
@@ -626,6 +667,8 @@ anexos_cul = st.file_uploader(
 st.divider()
 if st.button("✨ Generar y Empaquetar mi CV en PDF", type="primary", use_container_width=True):
     errores = []
+    if st.session_state.get("generaciones_cv", 0) >= MAX_GENERACIONES_SESION:
+        errores.append("Has alcanzado el límite de generaciones en esta sesión. Recarga la página si necesitas crear otro CV.")
     if not nombre.strip():
         errores.append("Escribe tu nombre y apellido.")
     if not titulo_prof.strip():
@@ -693,72 +736,14 @@ if st.button("✨ Generar y Empaquetar mi CV en PDF", type="primary", use_contai
                     portada_pdf, anexos_dni, todos_anexos
                 )
 
+                st.session_state["generaciones_cv"] = st.session_state.get("generaciones_cv", 0) + 1
                 st.session_state["cv_pdf_final"] = pdf_empaquetado
                 st.session_state["cv_total_paginas"] = total_paginas
                 st.session_state["cv_nombre_archivo"] = re.sub(
                     r"[^A-Za-z0-9_-]+", "_", nombre.strip()
                 ).strip("_")[:50] or "Postulante"
                 st.session_state["cv_pagado"] = False
-                st.session_state["cv_codigo"] = f"CV-{random.randint(1000, 9999)}"
+                st.session_state["intentos_verif_cv"] = 0
             except ValueError as err_val:
                 st.error(str(err_val))
-            except Exception:
-                st.error("Ocurrió un error al armar el PDF. Verifica que los archivos subidos no estén dañados.")
-
-if "cv_pdf_final" in st.session_state:
-    st.divider()
-    total_p = st.session_state["cv_total_paginas"]
-    codigo_cv = st.session_state["cv_codigo"]
-    st.success(f"Tu CV Documentado está listo ({total_p} página{'s' if total_p > 1 else ''} empaquetadas en un solo PDF).")
-
-    if st.session_state.get("cv_pagado", False):
-        st.download_button(
-            label=f"📥 Descargar CV Documentado ({total_p} págs. en PDF)",
-            data=st.session_state["cv_pdf_final"],
-            file_name=f"CV_Documentado_{st.session_state['cv_nombre_archivo']}.pdf",
-            mime="application/pdf",
-            type="primary",
-            use_container_width=True,
-        )
-    else:
-        st.info(f"💳 **Costo único por CV Documentado: {PRECIO_SOLES}** (Validación automática por Yape)")
-        st.markdown(
-            f"1. Abre tu **Yape** y transfiere **{PRECIO_SOLES}** al número **{NUMERO_YAPE}** (Titular: **{TITULAR_YAPE}**).\n"
-            f"2. **MUY IMPORTANTE:** En **Agregar mensaje** escribe exactamente este código único:"
-        )
-        st.code(codigo_cv, language="text")
-
-        if st.button("✅ Ya yapeé S/ 3.00 — Verificar y descargar", type="primary", use_container_width=True):
-            with st.spinner("Verificando pago con Yape..."):
-                if verificar_pago_yape(codigo_cv):
-                    st.session_state["cv_pagado"] = True
-                    st.rerun()
-                else:
-                    st.warning(
-                        f"Aún no detectamos el yapeo de {PRECIO_SOLES} con el código **{codigo_cv}**. "
-                        "Si acabas de yapear, espera 5 segundos y vuelve a pulsar el botón."
-                    )
-
-        with st.expander("¿Tienes un código de administrador?"):
-            clave_admin = obtener_secreto("CODIGO_ADMIN", "")
-            intentos = st.session_state.get("intentos_admin_cv", 0)
-
-            if not clave_admin:
-                st.caption("Acceso de administrador deshabilitado.")
-            elif intentos >= 2:
-                st.error("🔒 Acceso bloqueado tras 2 intentos fallidos.")
-            else:
-                codigo_ingresado = st.text_input(
-                    "Ingresa código:", type="password", key="admin_cv"
-                ).strip()
-                if st.button("Validar código", key="btn_admin_cv"):
-                    if codigo_ingresado == clave_admin:
-                        st.session_state["cv_pagado"] = True
-                        st.session_state["intentos_admin_cv"] = 0
-                        st.rerun()
-                    elif codigo_ingresado:
-                        st.session_state["intentos_admin_cv"] = intentos + 1
-                        if st.session_state["intentos_admin_cv"] >= 2:
-                            st.rerun()
-                        else:
-                            st.warning("Código incorrecto. Te queda 1 intento antes del bloqueo.")
+            except Exception
